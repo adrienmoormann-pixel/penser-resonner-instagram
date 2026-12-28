@@ -238,6 +238,7 @@ kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-b
     </div>
   </header>
 
+  <div class="note warn" id="roBar" style="margin-bottom:14px" hidden></div>
   <section class="stats" id="stats"></section>
 
   <div class="main">
@@ -446,13 +447,18 @@ function confirmBox(title, text, yes="Confirmer"){
 /* ------------------------------------------------------------------ */
 async function gh(path, opts={}){
   const headers = {"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"};
-  if (cfg.token) headers.Authorization = "Bearer " + cfg.token;
+  const lecture = !opts.method || opts.method === "GET";
+  if (cfg.token && !(S.ro && lecture)) headers.Authorization = "Bearer " + cfg.token;
   if (opts.body) headers["Content-Type"] = "application/json";
   const r = await fetch("https://api.github.com/repos/" + cfg.repo + path, {method: opts.method || "GET", headers, body: opts.body ? JSON.stringify(opts.body) : undefined, cache:"no-store"});
+  // Dépôt public : si le jeton est refusé, on continue en lecture seule au lieu de tout bloquer
+  if (r.status === 401 && lecture && headers.Authorization && !opts.strict){ S.ro = true; return gh(path, opts); }
   if (!r.ok){
     let msg = r.status + "";
     try { const j = await r.json(); msg += " — " + (j.message || ""); } catch(e){}
     if (r.status === 403 && opts.method && opts.method !== "GET") msg = "le jeton n'a pas le droit d'écrire dans le dépôt. Dans GitHub, donne-lui l'accès au dépôt avec Contents et Actions en « Read and write » (" + msg + ")";
+    if (r.status === 401) msg = "jeton GitHub expiré ou refusé. Ouvre les réglages (⚙) et colle un nouveau jeton";
+    if ((r.status === 403 || r.status === 429) && !headers.Authorization) msg = "limite de lecture sans jeton atteinte (60 requêtes par heure). Réessaie plus tard, ou colle un jeton dans les réglages (⚙)";
     const err = new Error(msg); err.status = r.status; throw err;
   }
   return r.status === 204 ? null : r.json();
@@ -492,17 +498,23 @@ async function commit(changes, message, onProgress){
 /* ------------------------------------------------------------------ */
 /* État                                                                */
 /* ------------------------------------------------------------------ */
-const S = { posts: [], loaded:false, loading:false, view: store.get("view","mois"), month: new Date(), headSha:null, error:null };
+var S = { posts: [], loaded:false, loading:false, ro: !cfg.token, view: store.get("view","mois"), month: new Date(), headSha:null, error:null };
 S.month.setDate(1);
 
 async function load(silent){
-  if (!cfg.token){ S.loaded = false; render(); return; }
   if (S.loading) return;
+  if (S.ro && silent && Date.now() - (S.lastLoad || 0) < 6e5) return;   // sans jeton : une lecture toutes les 10 min au plus
   S.loading = true; setPill("wait", "Chargement…");
   try {
     const ref = await gh("/git/ref/heads/main");
     const commitObj = await gh("/git/commits/" + ref.object.sha);
     const tree = await gh("/git/trees/" + commitObj.tree.sha + "?recursive=1");
+    // sans jeton, les textes passent par raw.githubusercontent.com, qui n'a pas la limite de l'API
+    const lire = async f => {
+      if (!S.ro) return textFromB64((await gh("/git/blobs/" + f.sha)).content);
+      const q = await fetch(`https://raw.githubusercontent.com/${cfg.repo}/${ref.object.sha}/${f.path.split("/").map(encodeURIComponent).join("/")}`);
+      if (!q.ok) throw new Error("lecture " + q.status); return q.text();
+    };
     const byFolder = {};
     for (const e of tree.tree){
       if (e.type !== "blob") continue;
@@ -515,15 +527,15 @@ async function load(silent){
       const pj = p.files.find(f => f.name === "post.json");
       const et = p.files.find(f => f.name === ".etat.json");
       p.json = {}; p.etat = null;
-      if (pj){ try { p.json = JSON.parse(textFromB64((await gh("/git/blobs/" + pj.sha)).content)); } catch(e){ p.invalid = "post.json illisible"; } }
+      if (pj){ try { p.json = JSON.parse(await lire(pj)); } catch(e){ p.invalid = "post.json illisible"; } }
       else p.invalid = "post.json manquant";
-      if (et){ try { p.etat = JSON.parse(textFromB64((await gh("/git/blobs/" + et.sha)).content)); } catch(e){} }
+      if (et){ try { p.etat = JSON.parse(await lire(et)); } catch(e){} }
       p.date = p.json.publier_le ? new Date(p.json.publier_le) : null;
       if (p.zone === "publies" && p.etat && p.etat.publie_le) p.date = new Date(p.etat.publie_le);
       return p;
     }));
-    S.posts = posts; S.headSha = ref.object.sha; S.loaded = true; S.error = null;
-    setPill("ok", "Synchronisé " + hm(new Date()));
+    S.posts = posts; S.headSha = ref.object.sha; S.loaded = true; S.error = null; S.lastLoad = Date.now();
+    setPill(S.ro ? "wait" : "ok", (S.ro ? "Lecture seule " : "Synchronisé ") + hm(new Date()));
   } catch(e){
     S.error = e;
     setPill("ko", e.status === 401 ? "Jeton refusé" : "Erreur de connexion");
@@ -561,7 +573,9 @@ const typeLabel = t => ({reel:"Reel", image:"Image", carrousel:"Carrousel"}[t] |
 /* ------------------------------------------------------------------ */
 function render(){
   renderNextRun();
-  if (!cfg.token || (!S.loaded && S.error && S.error.status === 401)){ renderOnboarding(); return; }
+  $("#roBar").hidden = !S.ro;
+  $("#roBar").innerHTML = S.ro ? `<b>Lecture seule.</b> ${cfg.token ? "Le jeton GitHub enregistré ici est expiré ou refusé." : "Aucun jeton GitHub n'est enregistré dans ce navigateur."} Les publications programmées ne sont pas touchées. Pour déplacer ou modifier un post, <a class="link" href="#" onclick="openSettings();return false">colle un nouveau jeton</a>.` : "";
+  if (!S.loaded && S.error && !cfg.token){ renderOnboarding(); return; }
   if (!S.loaded){ renderSkeleton(); return; }
   renderStats(); renderCalendar(); renderSide();
 }
@@ -741,7 +755,6 @@ window.addEventListener("drop", e => {
   if (!hasFiles(e)) return;
   e.preventDefault(); hideGlobalDrop();
   if ($("#edScrim").classList.contains("on")) return;
-  if (!cfg.token){ openSettings(); return; }
   openEditor(null, {files: Array.from(e.dataTransfer.files)});
 });
 
@@ -790,7 +803,7 @@ async function moveZone(p, zone, label){
 /* ------------------------------------------------------------------ */
 const E = { post:null, files:[], removed:[], cover:null, coverChanged:false, type:"reel", typeManual:false, sel:0, videoDur:0 };
 function openEditor(post, init={}){
-  if (!cfg.token){ openSettings(); return; }
+  if (S.ro && !post){ openSettings(); return; }
   Object.assign(E, {post: post || null, files:[], removed:[], cover:null, coverChanged:false, typeManual: !!post, sel:0, videoDur:0});
   const j = post ? post.json : {};
   E.type = j.type || "reel";
@@ -1001,11 +1014,13 @@ async function saveSettings(){
   store.set("hour", $("#setHour").value || "18:30");
   $("#setMsg").innerHTML = `<div class="note"><span class="spin"></span> Test de la connexion…</div>`;
   try {
-    const r = await gh("");
+    S.ro = !cfg.token;
+    const r = await gh("", {strict:true});
     const canWrite = r.permissions ? r.permissions.push : null;
     $("#setMsg").innerHTML = `<div class="note">✓ Connecté à <b>${esc(r.full_name)}</b>${canWrite === false ? " — ⚠ le jeton n'a pas le droit d'écrire" : ""}.</div>`;
     setTimeout(() => { $("#setScrim").classList.remove("on"); load(); }, 700);
   } catch(e){
+    if (e.status === 401) S.ro = true;
     $("#setMsg").innerHTML = `<div class="note ko">Connexion refusée (${esc(e.message)}). Vérifie le jeton et ses permissions.</div>`;
   }
 }
@@ -1025,7 +1040,7 @@ document.documentElement.dataset.theme = store.get("theme", "");
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = () => b.closest(".scrim").classList.remove("on"));
 document.querySelectorAll(".scrim").forEach(s => s.addEventListener("mousedown", e => { if (e.target === s && s.id !== "cfScrim") s.classList.remove("on"); }));
 $("#setSave").onclick = saveSettings;
-$("#setForget").onclick = () => { store.del("token"); $("#setScrim").classList.remove("on"); S.posts = []; S.loaded = false; setPill("", "Non connecté"); render(); };
+$("#setForget").onclick = () => { store.del("token"); $("#setScrim").classList.remove("on"); S.ro = true; load(); };
 const edDrop = $("#edDrop");
 edDrop.onclick = e => { if (e.target.tagName !== "VIDEO" && !(E.post && E.post.zone==="publies")) $("#edFile").click(); };
 edDrop.addEventListener("dragover", e => { e.preventDefault(); edDrop.classList.add("over"); });
