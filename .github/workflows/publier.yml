@@ -8,18 +8,66 @@ on:
       action:
         description: "Action"
         type: choice
-        options: [publier, essai, verifier]
+        options: [publier, attendre, essai, verifier]
         default: publier
 
 permissions:
   contents: write
+  actions: write        # relais d'une attente trop longue
 
-concurrency:
-  group: publication-instagram
-  cancel-in-progress: false
-
+# Un passage planifié qui trouve un post prévu dans les heures qui viennent attend
+# l'heure exacte (GitHub ne lance ses passages que 4 ou 5 fois par jour). La file est
+# relue toutes les 5 minutes : un post déplacé dans le dashboard est pris en compte.
+# La publication elle-même reste unique : un seul job « publier » à la fois, et
+# toujours sur la dernière version de la file, donc jamais deux fois le même post.
 jobs:
+  attendre:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      go: ${{ steps.attente.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule' || inputs.action == 'attendre'
+        with:
+          ref: main
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /publish.py
+            /file/
+
+      - name: Attendre l'heure du prochain post
+        id: attente
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ] && [ "${{ inputs.action }}" != "attendre" ]; then
+            echo "go=oui" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          FIN=$((SECONDS + 19800)); PORTEE=39600     # 5 h 30 d'attente, posts des 11 prochaines heures
+          while :; do
+            git pull -q --ff-only || true
+            S=$(python3 publish.py prochain || echo rien)
+            RESTE=$((FIN - SECONDS))
+            if [ "$S" = "rien" ] || [ "$S" -gt "$PORTEE" ]; then echo "Aucun post dans les 11 heures."; break; fi
+            if [ "$S" -le 0 ]; then echo "C'est l'heure."; break; fi
+            if [ "$RESTE" -le 60 ]; then
+              echo "Attente trop longue pour un seul passage : relais."
+              gh workflow run publier.yml -R "$GITHUB_REPOSITORY" --ref main -f action=attendre
+              echo "go=non" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            P=300; [ "$S" -lt "$P" ] && P=$S; [ "$RESTE" -lt "$P" ] && P=$RESTE
+            echo "Prochain post dans $S s ; nouvelle lecture dans $P s."
+            sleep "$P"
+          done
+          echo "go=oui" >> "$GITHUB_OUTPUT"
+
   publier:
+    needs: attendre
+    if: ${{ !cancelled() && needs.attendre.outputs.go != 'non' }}
+    concurrency:
+      group: publication-instagram
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -29,6 +77,8 @@ jobs:
       PAGES_BASE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main          # la file à jour, pas celle du moment du déclenchement
 
       - name: Lancer
         id: lancer

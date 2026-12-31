@@ -9,6 +9,7 @@ erreurs/ après 3 échecs).
 Commandes :
   python publish.py publier            publie le post dû le plus ancien (au plus un)
   python publish.py publier --essai    montre ce qui serait publié, sans rien envoyer
+  python publish.py prochain           secondes avant le prochain post (0 = dû, « rien » sinon)
   python publish.py verifier           vérifie le jeton et affiche le compte connecté
   python publish.py valider            vérifie tous les post.json de file/ (hors ligne)
   python publish.py renouveler         renouvelle le jeton et l'écrit sur la sortie
@@ -382,6 +383,19 @@ def cmd_publier(essai: bool) -> int:
     return code_invalides
 
 
+def cmd_prochain() -> int:
+    """Secondes avant le prochain post valide : sert au robot à attendre l'heure exacte."""
+    maintenant = datetime.now(timezone.utc)
+    dates = []
+    for dossier in sorted(p for p in FILE.iterdir() if p.is_dir()):
+        try:
+            dates.append(charger_post(dossier)["_date"])
+        except ErreurPost:
+            continue
+    print(max(0, int((min(dates) - maintenant).total_seconds()) + 1) if dates else "rien")
+    return 0
+
+
 def cmd_verifier() -> int:
     print(f"Type de jeton : {'connexion Instagram' if jeton_instagram() else 'connexion unifiée (Facebook)'}")
     uid = id_utilisateur()
@@ -427,12 +441,14 @@ def cmd_renouveler() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in {"publier", "verifier", "valider", "renouveler"}:
+    if not argv or argv[0] not in {"publier", "prochain", "verifier", "valider", "renouveler"}:
         print(__doc__)
         return 2
     cmd = argv[0]
     if cmd == "valider":
         return cmd_valider()
+    if cmd == "prochain":
+        return cmd_prochain()
     if "IG_ACCESS_TOKEN" not in os.environ and not (cmd == "publier" and "--essai" in argv):
         print("❌ IG_ACCESS_TOKEN absent.")
         return 2

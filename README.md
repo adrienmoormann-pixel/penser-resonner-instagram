@@ -6,7 +6,8 @@ via l'API officielle d'Instagram. Gratuit, sans serveur.
 ## Fonctionnement
 
 1. Chaque post est un dossier dans `file/` : un `post.json` et ses médias.
-2. Toutes les 30 minutes (à HH:07 et HH:37), le workflow **Publier sur Instagram** publie
+2. Plusieurs fois par jour, le workflow **Publier sur Instagram** lit la file. S'il trouve un post
+   prévu dans les 11 heures, il attend l'heure exacte. Il publie ensuite
    le plus ancien post dont la date est passée — un seul par passage.
 3. Le dossier publié part dans `publies/` avec le lien du post dans `.etat.json`.
    Après 3 échecs, il part dans `erreurs/` et GitHub t'envoie un mail.
